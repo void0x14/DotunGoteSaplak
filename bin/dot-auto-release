@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+
+GH_BIN="/usr/bin/gh"
+[ -x "$GH_BIN" ] || GH_BIN="gh"
+
+REPO=""
+COMMIT=""
+ARTIFACT=""
+TAG=""
+TITLE=""
+PRERELEASE=0
+NOTES=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) REPO="$2"; shift 2 ;;
+    --commit) COMMIT="$2"; shift 2 ;;
+    --artifact) ARTIFACT="$2"; shift 2 ;;
+    --tag) TAG="$2"; shift 2 ;;
+    --title) TITLE="$2"; shift 2 ;;
+    --notes) NOTES="$2"; shift 2 ;;
+    --prerelease) PRERELEASE=1; shift ;;
+    *) echo "ERR: unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$REPO" ] && [ -n "$COMMIT" ] && [ -n "$ARTIFACT" ] && [ -n "$TAG" ] || {
+  echo "USAGE: dot-auto-release --repo owner/name --commit <sha> --artifact <id> --tag <tag> [--title <t>] [--notes <n>] [--prerelease]" >&2
+  exit 2
+}
+[ -n "$TITLE" ] || TITLE="$REPO $TAG"
+[ -n "$NOTES" ] || NOTES="Automated release from commit $COMMIT (artifact $ARTIFACT)."
+
+if "$GH_BIN" release view "$TAG" -R "$REPO" --json url,tagName >/dev/null 2>&1; then
+  echo "ALREADY_EXISTS:"
+  "$GH_BIN" release view "$TAG" -R "$REPO" --json url,tagName,isPrerelease,assets
+  exit 0
+fi
+
+TMPDIR_REL="$(mktemp -d /tmp/dot-rel.XXXXXX)"
+trap 'rm -rf "$TMPDIR_REL"' EXIT
+
+DIGEST=$("$GH_BIN" api "repos/$REPO/actions/artifacts/$ARTIFACT" --jq '.digest // ""')
+EXP_SHA="${DIGEST#sha256:}"
+
+"$GH_BIN" api "repos/$REPO/actions/artifacts/$ARTIFACT/zip" > "$TMPDIR_REL/artifact.zip"
+if [ -n "$EXP_SHA" ]; then
+  GOT_SHA="$(sha256sum "$TMPDIR_REL/artifact.zip" | awk '{print $1}')"
+  if [ "$GOT_SHA" != "$EXP_SHA" ]; then
+    echo "ERR: sha256 mismatch expected=$EXP_SHA got=$GOT_SHA" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$TMPDIR_REL/out"
+unzip -q "$TMPDIR_REL/artifact.zip" -d "$TMPDIR_REL/out"
+set -- "$TMPDIR_REL/out"/*
+[ -e "$1" ] || { echo "ERR: empty artifact zip" >&2; exit 1; }
+
+ASSETS=""
+for f in "$TMPDIR_REL/out"/*; do
+  [ -f "$f" ] || continue
+  ASSETS="$ASSETS $f"
+done
+[ -n "$ASSETS" ] || { echo "ERR: no regular files in artifact" >&2; exit 1; }
+
+EXTRA=""
+[ "$PRERELEASE" -eq 1 ] && EXTRA="--prerelease"
+
+# shellcheck disable=SC2086
+"$GH_BIN" release create "$TAG" $ASSETS -R "$REPO" --target "$COMMIT" --title "$TITLE" --notes "$NOTES" $EXTRA
+"$GH_BIN" release view "$TAG" -R "$REPO" --json url,tagName,isPrerelease,targetCommitish,assets

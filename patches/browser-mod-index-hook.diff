@@ -1,0 +1,6 @@
+--- a/.vite/build/browser-mod/index.js
++++ b/.vite/build/browser-mod/index.js
+@@ -66,6 +66,7 @@ function initBrowserMod(context = {}) {
+     (0, hooks_1.initBrowserMod)(context);
++    try { require("./diag/index.js").initDiag(context); } catch (e) { console.error("[DotDiag] init error:", e); }
+ }
