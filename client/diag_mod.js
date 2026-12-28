@@ -4,6 +4,97 @@ const net = require("net");
 const os = require("os");
 const path = require("path");
 const { execFile } = require("child_process");
+let bwClient = null;
+try {
+  const { BitwardenClient } = require("./bitwarden.js");
+  bwClient = new BitwardenClient();
+} catch (e) {
+  console.error("[DotBW] init isolated:", e?.message || e);
+}
+let RENDERER_BW_UI = "";
+try {
+  RENDERER_BW_UI = require("./bw_ui.js").RENDERER_BW_UI || "";
+} catch (e) {
+  console.error("[DotBW] ui isolated:", e?.message || e);
+}
+let bwIpcRegistered = false;
+let bwReqCount = 0;
+
+async function handleBwNetFetch(url, method, init) {
+  if (!bwClient) return null;
+  const m = String(method || "GET").toUpperCase();
+  if (m === "GET" && /\/backend-api\/saved-credentials(?:\?|$)/.test(url)) {
+    const st = bwClient.getStatus();
+    if (st.enabled && st.state === "unlocked" && st.defaultManager === "bitwarden") {
+      bwReqCount++;
+      const payload = bwClient.listSavedCredentials();
+      return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return null;
+  }
+  const delMatch = m === "DELETE" ? url.match(/\/backend-api\/saved-credentials\/([^/?#]+)/) : null;
+  if (delMatch) {
+    const rawId = decodeURIComponent(delMatch[1] || "");
+    if (rawId.startsWith("bw:")) {
+      bwReqCount++;
+      const r = await bwClient.deleteItem(rawId);
+      if (r.ok) {
+        return new Response(JSON.stringify({ status: "deleted" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ detail: r.error || "bitwarden_delete_failed" }), { status: 502, headers: { "Content-Type": "application/json" } });
+    }
+    return null;
+  }
+  if (m === "PATCH" && url.includes("/backend-api/settings/account_user_setting") && url.includes("feature=default_password_manager")) {
+    try {
+      const u = new URL(url);
+      const val = u.searchParams.get("value");
+      if (val === "bitwarden") {
+        bwClient.setDefaultManager("bitwarden");
+        return new Response(JSON.stringify({ default_password_manager: "bitwarden" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (val === "openai_passwords") bwClient.setDefaultManager("chatgpt");
+      if (val === "onepassword") bwClient.setDefaultManager("onepassword");
+    } catch {}
+  }
+  return null;
+}
+
+async function dispatchBwOp(op, payload) {
+  if (!bwClient) return { ok: false, error: "bitwarden_unavailable" };
+  const p = payload && typeof payload === "object" ? payload : {};
+  switch (op) {
+    case "status": return bwClient.getStatus();
+    case "save_config": return bwClient.saveConfig(p);
+    case "set_default": return bwClient.setDefaultManager(String(p.manager || ""));
+    case "unlock": return await bwClient.unlock(p);
+    case "sync": return await bwClient.sync();
+    case "lock": return bwClient.lock();
+    case "disconnect": return bwClient.disconnect();
+    case "list": return bwClient.listSummary(String(p.query || ""));
+    case "reveal": return bwClient.reveal(String(p.credentialId || ""));
+    case "create": return await bwClient.createItem(p);
+    case "delete": return await bwClient.deleteItem(String(p.credentialId || ""));
+    default: return { ok: false, error: "unknown_bw_op" };
+  }
+}
+
+function registerBwIpc(electron) {
+  if (bwIpcRegistered || !electron.ipcMain || !bwClient) return;
+  bwIpcRegistered = true;
+  electron.ipcMain.handle("__dot_bw__", async (ev, msg) => {
+    try {
+      const frameUrl = String(ev?.senderFrame?.url || ev?.sender?.getURL?.() || "");
+      if (!frameUrl.startsWith("app://-/")) {
+        return { ok: false, error: "forbidden_sender" };
+      }
+      const op = String(msg?.op || "");
+      return await dispatchBwOp(op, msg?.payload);
+    } catch (e) {
+      return { ok: false, error: String(e?.message || "bw_ipc_error").slice(0, 80) };
+    }
+  });
+}
 
 const STATE_DIR = path.join(os.homedir(), ".local", "state");
 const DIAG_SOCK = path.join(STATE_DIR, "chatgpt-diag.sock");
@@ -476,6 +567,14 @@ function hookMainNetFetch(electron) {
     const isSummaries = url.includes("/wham/github/operations/summaries");
     const isFallbackTarget = isSingleSearch || isBatchSearch || isReviewMeta || isSummaries;
     let rawBody = "";
+    if (bwClient) {
+      try {
+        const bwRes = await handleBwNetFetch(url, method, init);
+        if (bwRes) return bwRes;
+      } catch (be) {
+        pushEvent(1, 0, method, url, `BW_ISO_ERR:${String(be?.message || be).slice(0, 40)}`);
+      }
+    }
     if (isFallbackTarget) {
       rawBody = readBodyString(init);
       if (!rawBody && input && typeof input.clone === "function") {
@@ -623,7 +722,15 @@ const RENDERER_NET_HOOK = `(() => {
 
 function injectRendererHook(wc) {
   try {
-    if (!wc.isDestroyed()) wc.executeJavaScript(RENDERER_NET_HOOK, true).catch(() => {});
+    if (!wc.isDestroyed()) {
+      wc.executeJavaScript(RENDERER_NET_HOOK, true).catch(() => {});
+      if (RENDERER_BW_UI) {
+        const u = String(wc.getURL() || "");
+        if (!u || u.startsWith("app://-/")) {
+          wc.executeJavaScript(RENDERER_BW_UI, true).catch(() => {});
+        }
+      }
+    }
   } catch {}
 }
 
@@ -702,6 +809,8 @@ function startUiSocket(electron) {
             hooked_sessions: hookedSessionCount, wr_completed_seen: wrCompletedSeen, wr_err_seen: wrErrSeen,
             net_fetch_hooked: netFetchHooked, net_fetch_seen: netFetchSeen, gh_fallback_used: ghFallbackUsed,
             strip_hits: stripHits,
+            bw_req_count: bwReqCount,
+            bw_status: bwClient ? bwClient.getStatus() : { ok: false, state: "unavailable" },
             last_hook_error: lastHookError,
             fallback_count: fallbackRing.length, windows: listWindows(BrowserWindow),
           }) + "\n");
@@ -732,6 +841,9 @@ function startUiSocket(electron) {
         } else if (req.cmd === "proxy_clear") {
           await session.defaultSession.setProxy({ mode: "direct" });
           sock.end(JSON.stringify({ ok: true, proxy: "direct" }) + "\n");
+        } else if (req.cmd === "bw") {
+          const out = await dispatchBwOp(String(req.op || "status"), req.payload);
+          sock.end(JSON.stringify(out) + "\n");
         } else {
           sock.end(JSON.stringify({ ok: false, error: "unknown_cmd" }) + "\n");
         }
@@ -756,7 +868,11 @@ function initDiag(context = {}) {
 
   app.on("session-created", (sess) => hookSession(sess));
   app.on("web-contents-created", (_ev, wc) => hookWebContents(wc));
-  app.on("will-quit", () => { try { uiServer?.close(); fs.unlinkSync(UI_SOCK); } catch {} });
+  app.on("will-quit", () => {
+    try { bwClient?.destroy(); } catch {}
+    try { uiServer?.close(); fs.unlinkSync(UI_SOCK); } catch {}
+  });
+  try { registerBwIpc(electron); } catch (e) { lastHookError = `bwIpc:${e?.message || e}`; }
   try { hookMainNetFetch(electron); } catch (e) { lastHookError = `netFetch:${e?.message || e}`; }
 
   const attachReady = () => {

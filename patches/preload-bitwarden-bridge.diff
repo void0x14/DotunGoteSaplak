@@ -1,0 +1,5 @@
+--- a/.vite/build/preload.js
++++ b/.vite/build/preload.js
+@@ -1,2 +1,3 @@
+ //# sourceMappingURL=preload.js.map
++;try{const{contextBridge:cb,ipcRenderer:ir}=require("electron");cb.exposeInMainWorld("dotBitwarden",{call:(op,payload)=>ir.invoke("__dot_bw__",{op,payload})});}catch{}
